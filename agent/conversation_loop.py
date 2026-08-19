@@ -50,6 +50,7 @@ from agent.runtime_cwd import resolve_agent_cwd
 from agent.message_sanitization import (
     close_interrupted_tool_sequence,
     _repair_tool_call_arguments,
+    extract_text_tool_calls,
     _sanitize_messages_non_ascii,
     _sanitize_messages_surrogates,
     _sanitize_structure_non_ascii,
@@ -6813,10 +6814,19 @@ def run_conversation(
                     "partial": True,
                     "error": "Codex response remained incomplete after 3 continuation attempts",
                 }
-            elif hasattr(agent, "_codex_incomplete_retries"):
-                agent._codex_incomplete_retries = 0
-            
             # Check for tool calls
+            if not assistant_message.tool_calls and getattr(assistant_message, "content", None):
+                repair_fn = getattr(agent, "_repair_tool_call", None)
+                valid_names = getattr(agent, "valid_tool_names", None)
+                extracted = extract_text_tool_calls(
+                    assistant_message.content,
+                    valid_tool_names=valid_names,
+                    repair_fn=repair_fn,
+                )
+                if extracted:
+                    assistant_message.tool_calls = extracted
+                    assistant_message.content = None
+
             if assistant_message.tool_calls:
                 if not agent.quiet_mode:
                     agent._vprint(f"{agent.log_prefix}🔧 Processing {len(assistant_message.tool_calls)} tool call(s)...")

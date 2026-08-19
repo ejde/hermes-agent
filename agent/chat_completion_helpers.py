@@ -42,6 +42,7 @@ from agent.message_metadata import append_message, stamp_message_timestamp
 from agent.message_sanitization import (
     _sanitize_surrogates,
     _repair_tool_call_arguments,
+    extract_text_tool_calls,
 )
 from agent.reasoning_summaries import separate_glued_reasoning_blocks
 from agent.stream_single_writer import claim_stream_writer, stream_writer_is_current
@@ -4354,6 +4355,17 @@ def interruptible_streaming_api_call(agent, api_kwargs: dict, *, on_first_delta=
                         arguments=arguments,
                     ),
                 ))
+
+        if not mock_tool_calls and full_content and full_content.strip():
+            repair_fn = getattr(agent, "_repair_tool_call", None)
+            valid_names = getattr(agent, "valid_tool_names", None)
+            extracted = extract_text_tool_calls(
+                full_content, valid_tool_names=valid_names, repair_fn=repair_fn
+            )
+            if extracted:
+                mock_tool_calls = extracted
+                full_content = None
+                finish_reason = "tool_calls"
 
         # Zero-chunk guard: stream yielded nothing usable — a provider/upstream
         # error or malformed SSE, not a legitimate empty completion. Raise so the

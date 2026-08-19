@@ -18,7 +18,7 @@ import hashlib
 import json
 import logging
 import re
-from typing import Any
+from typing import Any, Callable, List, Optional, Sequence, Set
 
 logger = logging.getLogger(__name__)
 
@@ -293,6 +293,91 @@ def _repair_tool_call_arguments(raw_args: str, tool_name: str = "?") -> str:
     return "{}"
 
 
+def extract_text_tool_calls(
+    content: Optional[str],
+    valid_tool_names: Optional[Set[str] | Sequence[str]] = None,
+    repair_fn: Optional[Callable[[str], Optional[str]]] = None,
+) -> Optional[List[Any]]:
+    """Extract tool calls emitted as raw text/JSON/XML by local models.
+
+    Models running via local backends (Ollama, llama.cpp, vLLM, LM Studio)
+    sometimes emit tool invocations as raw JSON objects, markdown code blocks,
+    or XML tags (e.g. ``<tool_call>...``) directly in assistant text content
+    instead of structured API tool_calls.
+
+    When content matches a valid (or auto-reparable) tool signature, this
+    helper returns a list of mock tool call namespaces (id, type="function",
+    extra_content=None, function=SimpleNamespace(name=..., arguments=...)).
+    Returns None if content does not contain valid tool calls.
+    """
+    if not content or not isinstance(content, str):
+        return None
+    raw_text = content.strip()
+    if not (raw_text.startswith("{") or "<tool_call>" in raw_text or "```" in raw_text):
+        return None
+
+    import uuid
+    from types import SimpleNamespace
+
+    # 1. XML tags: <tool_call> ... </tool_call>
+    blocks = re.findall(r'<tool_call>\s*(.*?)\s*</tool_call>', raw_text, re.DOTALL)
+
+    # 2. Markdown codeblocks: ```json ... ``` or plain JSON
+    if not blocks:
+        json_blocks = re.findall(r'```(?:json)?\s*(\{\s*"name"\s*:.*?\})\s*```', raw_text, re.DOTALL)
+        if json_blocks:
+            blocks = json_blocks
+        elif raw_text.startswith("{") and raw_text.endswith("}"):
+            blocks = [raw_text]
+
+    if not blocks:
+        return None
+
+    extracted: list[Any] = []
+    valid_set = set(valid_tool_names) if valid_tool_names is not None else None
+
+    for block in blocks:
+        data = None
+        try:
+            data = json.loads(block)
+        except Exception:
+            try:
+                repaired = _repair_tool_call_arguments(block)
+                data = json.loads(repaired)
+            except Exception:
+                continue
+
+        if not isinstance(data, dict):
+            continue
+
+        name = data.get("name")
+        args = data.get("arguments", data.get("parameters", {}))
+        if not isinstance(name, str) or not name.strip():
+            continue
+
+        eff_name = name.strip()
+        if valid_set is not None and eff_name not in valid_set and repair_fn:
+            repaired_name = repair_fn(eff_name)
+            if repaired_name:
+                eff_name = repaired_name
+
+        if valid_set is None or eff_name in valid_set:
+            args_str = json.dumps(args) if isinstance(args, dict) else str(args)
+            extracted.append(
+                SimpleNamespace(
+                    id=f"call_{uuid.uuid4().hex[:8]}",
+                    type="function",
+                    extra_content=None,
+                    function=SimpleNamespace(
+                        name=eff_name,
+                        arguments=args_str,
+                    ),
+                )
+            )
+
+    return extracted if extracted else None
+
+
 def close_interrupted_tool_sequence(messages: list, final_response: Any = None) -> bool:
     """Append a synthetic assistant turn when an interrupted tail is a tool result.
 
@@ -485,6 +570,7 @@ __all__ = [
     "_sanitize_messages_surrogates",
     "_escape_invalid_chars_in_json_strings",
     "_repair_tool_call_arguments",
+    "extract_text_tool_calls",
     "_strip_non_ascii",
     "_sanitize_messages_non_ascii",
     "_sanitize_tools_non_ascii",
